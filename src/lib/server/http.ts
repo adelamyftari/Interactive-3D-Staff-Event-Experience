@@ -2,7 +2,7 @@ import "server-only";
 import { connection } from "next/server";
 import { checkAccess, sameOrigin } from "./auth.ts";
 import { storageProblem } from "./data-dir.ts";
-import { UserError } from "./state.ts";
+import { UserError } from "./errors.ts";
 
 /**
  * Every data endpoint: only for a signed-in visitor (or, without a password, this computer only),
@@ -31,7 +31,9 @@ export async function respond(request: Request, write: boolean, handler: () => P
   } catch (error) {
     if (error instanceof UserError) return json({ error: error.message }, error.status);
     console.error(error);
-    const message = error instanceof Error ? error.message : "Something went wrong on the server.";
+    /* Database driver errors can name tables or servers: the page only gets a plain message. */
+    const fromDriver = Boolean(error && typeof error === "object" && ("code" in error || "severity" in error));
+    const message = error instanceof Error && !fromDriver ? error.message : "Something went wrong on the server.";
     return json({ error: message }, 500);
   }
 }

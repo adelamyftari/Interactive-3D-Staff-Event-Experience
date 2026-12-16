@@ -9,13 +9,17 @@
     "start": "node scripts/start.ts",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
-    "check-data": "node scripts/check-data.ts"
+    "check-data": "node scripts/check-data.ts",
+    "db:check": "node --env-file-if-exists=.env.local scripts/db-check.ts",
+    "db:migrate": "node --env-file-if-exists=.env.local scripts/db-migrate.ts",
+    "db:import": "node --env-file-if-exists=.env.local scripts/db-import.ts"
   },
   "engines": {
-    "node": ">=24.0.0"
+    "node": "24.x"
   },
   "dependencies": {
     "@gsap/react": "^2.1.2",
+    "@neondatabase/serverless": "^1.2.2",
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
     "@react-three/postprocessing": "^3.2.2",

@@ -1,10 +1,10 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { onRailway } from "./data-dir.ts";
+import { isHosted } from "./data-dir.ts";
 
 /**
  * Who may open the presentation and its data.
  *
- * - Password mode, when APP_PASSWORD is set (required on Railway, which refuses to serve without it): every page and every data
+ * - Password mode, when APP_PASSWORD is set (required on Vercel and Railway, which refuse to serve without it): every page and every data
  *   endpoint needs a signed session cookie, given after the password is entered on /login.
  * - Local mode, when it is not: as before, only this computer (localhost) may open it.
  *
@@ -27,7 +27,7 @@ export function authConfig(): AuthConfig {
   if (!password) {
     if (secret) return { mode: "misconfigured", problem: "SESSION_SECRET is set but APP_PASSWORD is not." };
     /* A deployment is reachable from the internet: it never runs without a password. */
-    if (onRailway()) return { mode: "misconfigured", problem: "set APP_PASSWORD and SESSION_SECRET in the Railway service variables." };
+    if (isHosted()) return { mode: "misconfigured", problem: "set APP_PASSWORD and SESSION_SECRET in the project's environment variables." };
     return { mode: "local" };
   }
   if (password.length < 10) return { mode: "misconfigured", problem: "APP_PASSWORD must be at least 10 characters." };

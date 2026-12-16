@@ -410,7 +410,9 @@ function DataTab({ date, data }: { date: string | null; data: PublicState }) {
       ? `Uploaded ${new Date(data.source.loadedAt).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`
       : data.source.kind === "none"
         ? "Upload the organisers' workbook to begin. It is kept on this server only."
-        : "From the data folder";
+        : data.hasDataWorkbook
+          ? "From the data folder"
+          : "Imported into the database";
 
   return (
     <>

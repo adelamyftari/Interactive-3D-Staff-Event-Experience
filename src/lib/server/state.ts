@@ -1,29 +1,36 @@
-import "server-only";
-import { randomInt } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { DrawResult, Guest, ImportSummary, Lists, PublicState, Winner, WinnersByDate } from "../../types/guests";
 import { clean, defaultDate, nameKey, sortDates } from "../guests.ts";
-import { applyRules, applyRulesToLists, currentRules, isExcluded } from "./participant-rules.ts";
+import { storageKind } from "./data-dir.ts";
+import { UserError } from "./errors.ts";
+import { applyRules, applyRulesToLists, currentRules, installRules, isExcluded } from "./participant-rules.ts";
+import { databaseTransaction, stableJson } from "./store-db.ts";
 import { DATA_DIR, listsId, loadWorkbook, NO_WORKBOOK, validate, type SourceWorkbook } from "./workbook.ts";
 
 /**
  * The saved state of the party: who is still in the draw, the winners and the settings.
- * It is kept in a JSON file in the private data folder, so it does not depend on one browser,
- * and every change goes through one queue, so two requests can never draw at the same time.
+ * It is kept in the database when there is one (store-db.ts: one transaction per request, under a
+ * row lock, so two requests can never draw at the same time, on any server), otherwise in a JSON
+ * file in the private data folder (every change through one queue in this process).
+ * It never depends on one browser.
  *
  * Rules, per date and independent between dates: a winner leaves that date's draw at once and
  * cannot be drawn again until that date's winners are cleared; clearing returns them to the draw,
  * except people who were removed by hand or are excluded for good (see participant-rules.ts).
  */
 
-interface UploadedSource {
+export interface UploadedSource {
   fileName: string;
   loadedAt: number;
   lists: Lists;
+  /** "import": the organisers' workbook brought in with npm run db:import; otherwise uploaded on the page. */
+  origin?: "import" | "upload";
+  duplicatesRemoved?: number;
 }
 
-interface StoredState {
+export interface StoredState {
   format: "lucky-staff-next/state";
   version: 1;
   /** The fingerprint of the source lists that `lists` were made from. */
@@ -39,11 +46,7 @@ interface StoredState {
   updatedAt: number;
 }
 
-export class UserError extends Error {
-  constructor(message: string, readonly status = 400) {
-    super(message);
-  }
-}
+export { UserError };
 
 const STATE_FILE = path.join(/*turbopackIgnore: true*/ DATA_DIR, "state.json");
 const BACKUP_DIR = path.join(/*turbopackIgnore: true*/ DATA_DIR, "backups");
@@ -51,15 +54,58 @@ const KEPT_BACKUPS = 60;
 const MAX_GUESTS_PER_DATE = 5000;
 const DATE = /^\d{2}\.\d{2}\.\d{4}$/;
 
-/* ---------------------------------------------------------------- queue */
+/* ---------------------------------------------------------------- storage */
+
+/** One request's access to the stored state: the data folder or the database. */
+export interface Session {
+  /** Where the state is, for messages. */
+  readonly where: string;
+  readonly restoreHint: string;
+  /** The saved state (not yet checked), or null when nothing was ever saved. */
+  read(): Promise<unknown | null>;
+  /** The data folder's workbook; none with a database. */
+  workbook(): Promise<SourceWorkbook>;
+  write(state: StoredState): Promise<void>;
+  backup(state: StoredState, reason: string): Promise<void>;
+  /* Database only. */
+  getSetting?(key: string): Promise<unknown | null>;
+  setSetting?(key: string, value: unknown): Promise<boolean>;
+  hasHistory?(): Promise<boolean>;
+}
 
 const shared = globalThis as typeof globalThis & { __luckyQueue?: Promise<unknown> };
 
-/** Runs one change at a time, across every route of the server. */
+/** Runs one change at a time, across every route of this server process. */
 function serialized<T>(task: () => Promise<T>): Promise<T> {
   const run = (shared.__luckyQueue ?? Promise.resolve()).then(task, task);
   shared.__luckyQueue = run.catch(() => undefined);
   return run;
+}
+
+const fileSession: Session = {
+  where: STATE_FILE,
+  restoreHint: `Restore a backup from ${BACKUP_DIR}.`,
+  async read() {
+    let text: string;
+    try {
+      text = await readFile(/*turbopackIgnore: true*/ STATE_FILE, "utf8");
+    } catch {
+      return null;
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { unreadable: true };
+    }
+  },
+  workbook: loadWorkbook,
+  write: (state) => writeAtomically(STATE_FILE, JSON.stringify(state, null, 1)),
+  backup: fileBackup,
+};
+
+/** Runs one operation on the stored state: in one database transaction, or through the file queue. */
+function transact<T>(task: (session: Session) => Promise<T>): Promise<T> {
+  return storageKind() === "database" ? databaseTransaction(task) : serialized(() => task(fileSession));
 }
 
 /* ---------------------------------------------------------------- files */
@@ -84,7 +130,9 @@ async function writeAtomically(file: string, text: string) {
 }
 
 /** Keeps a copy of the state before anything that replaces or clears data. */
-async function backup(state: StoredState, reason: string) {
+const backup = (session: Session, state: StoredState, reason: string) => session.backup(state, reason);
+
+async function fileBackup(state: StoredState, reason: string) {
   /* Milliseconds and the revision keep two backups in the same second apart; the name still sorts by time. */
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").replace(".", "-").replace("Z", "");
   await writeAtomically(path.join(/*turbopackIgnore: true*/ BACKUP_DIR, `state-${stamp}-r${state.revision}-${reason}.json`), JSON.stringify(state));
@@ -92,10 +140,10 @@ async function backup(state: StoredState, reason: string) {
   await Promise.all(files.slice(0, Math.max(0, files.length - KEPT_BACKUPS)).map((file) => rm(/*turbopackIgnore: true*/ path.join(BACKUP_DIR, file), { force: true })));
 }
 
-async function save(state: StoredState) {
+async function save(session: Session, state: StoredState) {
   state.revision += 1;
   state.updatedAt = Date.now();
-  await writeAtomically(STATE_FILE, JSON.stringify(state, null, 1));
+  await session.write(state);
 }
 
 /* ---------------------------------------------------------------- rules */
@@ -119,8 +167,8 @@ function sourceOf(state: StoredState, workbook: SourceWorkbook) {
   if (!state.uploadedSource) {
     return { kind: "workbook" as const, fileName: workbook.fileName, loadedAt: 0, lists: workbook.lists, validation: workbook.validation };
   }
-  const { fileName, loadedAt, lists } = state.uploadedSource;
-  return { kind: "upload" as const, fileName, loadedAt, lists, validation: validate(lists, 0) };
+  const { fileName, loadedAt, lists, origin, duplicatesRemoved } = state.uploadedSource;
+  return { kind: origin === "import" ? ("workbook" as const) : ("upload" as const), fileName, loadedAt, lists, validation: validate(lists, duplicatesRemoved ?? 0) };
 }
 
 function initialState(workbook: SourceWorkbook): StoredState {
@@ -138,26 +186,23 @@ function initialState(workbook: SourceWorkbook): StoredState {
   };
 }
 
-async function load(): Promise<{ state: StoredState; workbook: SourceWorkbook }> {
-  const workbook = await loadWorkbook();
-  let text: string | null = null;
-  try {
-    text = await readFile(/*turbopackIgnore: true*/ STATE_FILE, "utf8");
-  } catch {
-    /* First start: begin from the workbook. */
-  }
-  if (text === null) {
+async function load(session: Session): Promise<{ state: StoredState; workbook: SourceWorkbook }> {
+  /* Read first: with a database, this also brings the participant rules the workbook is read under. */
+  const saved = await session.read();
+  const workbook = await session.workbook();
+  if (saved === null) {
+    /* First start: begin from the workbook (or from nothing, until one is imported or uploaded). */
     const state = initialState(workbook);
-    await save(state);
+    await save(session, state);
     return { state, workbook };
   }
 
   let state: StoredState;
   try {
-    state = parseStoredState(JSON.parse(text));
+    state = parseStoredState(saved);
   } catch {
-    /* Never start over silently: the unreadable file stays where it is until someone looks at it. */
-    throw new UserError(`The saved state in ${STATE_FILE} cannot be read. Restore a backup from ${BACKUP_DIR}.`, 500);
+    /* Never start over silently: the unreadable state stays where it is until someone looks at it. */
+    throw new UserError(`The saved state in ${session.where} cannot be read. ${session.restoreHint}`, 500);
   }
 
   /*
@@ -165,10 +210,10 @@ async function load(): Promise<{ state: StoredState; workbook: SourceWorkbook }>
    * A workbook that is missing is not a change: the saved lists stay as they are until it is back.
    */
   if (!state.uploadedSource && workbook.id !== NO_WORKBOOK.id && state.sourceId !== workbook.id) {
-    await backup(state, "workbook-changed");
+    await backup(session, state, "workbook-changed");
     state.lists = eligibleLists(workbook.lists, state.winners, state.removed);
     state.sourceId = workbook.id;
-    await save(state);
+    await save(session, state);
   }
 
   /* The standing rules hold for lists saved before they existed too: nobody excluded, no winner, in any draw. */
@@ -178,11 +223,11 @@ async function load(): Promise<{ state: StoredState; workbook: SourceWorkbook }>
     && (!state.uploadedSource || JSON.stringify(ruledUpload) === JSON.stringify(state.uploadedSource.lists))
     && state.removeWinner;
   if (!upToDate) {
-    await backup(state, "participant-rules");
+    await backup(session, state, "participant-rules");
     state.lists = ruled;
     if (state.uploadedSource && ruledUpload) state.uploadedSource.lists = ruledUpload;
     state.removeWinner = true;
-    await save(state);
+    await save(session, state);
   }
   return { state, workbook };
 }
@@ -200,7 +245,7 @@ function publicState(state: StoredState, workbook: SourceWorkbook): PublicState 
     removeWinner: state.removeWinner,
     hasDataWorkbook: workbook.id !== NO_WORKBOOK.id,
     source: { kind: source.kind, fileName: source.fileName, loadedAt: source.loadedAt },
-    validation: { ...source.validation, duplicatesRemoved: source.kind === "workbook" ? workbook.validation.duplicatesRemoved : source.validation.duplicatesRemoved },
+    validation: source.validation,
   };
 }
 
@@ -217,8 +262,8 @@ const indexOf = (guests: Guest[], name: string) => {
 /* ---------------------------------------------------------------- operations */
 
 export function readState(): Promise<PublicState> {
-  return serialized(async () => {
-    const { state, workbook } = await load();
+  return transact(async (session) => {
+    const { state, workbook } = await load(session);
     return publicState(state, workbook);
   });
 }
@@ -229,8 +274,8 @@ export function readState(): Promise<PublicState> {
  * page animates to this result. Sending the same request id again returns the same winner.
  */
 export function draw(dateValue: unknown, requestId: unknown): Promise<DrawResult> {
-  return serialized(async () => {
-    const { state, workbook } = await load();
+  return transact(async (session) => {
+    const { state, workbook } = await load(session);
     const date = requireDate(state, workbook, dateValue);
     if (typeof requestId !== "string" || !/^[\w-]{8,64}$/.test(requestId)) throw new UserError("Invalid draw request.");
 
@@ -248,14 +293,14 @@ export function draw(dateValue: unknown, requestId: unknown): Promise<DrawResult
 
     (state.winners[date] ??= []).push(winner);
     eligible.splice(indexOf(eligible, guest.name), 1);
-    await save(state);
+    await save(session, state);
     return { winner, eligibleCount: pool.length, state: publicState(state, workbook) };
   });
 }
 
 export function addGuest(dateValue: unknown, input: unknown, at?: unknown): Promise<PublicState> {
-  return serialized(async () => {
-    const { state, workbook } = await load();
+  return transact(async (session) => {
+    const { state, workbook } = await load(session);
     const date = requireDate(state, workbook, dateValue);
     const entered = parseGuest(input);
     const guest = applyRules(entered);
@@ -266,14 +311,14 @@ export function addGuest(dateValue: unknown, input: unknown, at?: unknown): Prom
     state.removed[date] = (state.removed[date] ?? []).filter((key) => key !== nameKey(guest.name));
     const index = typeof at === "number" && Number.isInteger(at) && at >= 0 && at <= guests.length ? at : guests.length;
     guests.splice(index, 0, guest);
-    await save(state);
+    await save(session, state);
     return publicState(state, workbook);
   });
 }
 
 export function removeGuest(dateValue: unknown, name: unknown): Promise<{ index: number; guest: Guest; state: PublicState }> {
-  return serialized(async () => {
-    const { state, workbook } = await load();
+  return transact(async (session) => {
+    const { state, workbook } = await load(session);
     const date = requireDate(state, workbook, dateValue);
     const guests = state.lists[date] ?? [];
     const index = typeof name === "string" ? indexOf(guests, name) : -1;
@@ -281,7 +326,7 @@ export function removeGuest(dateValue: unknown, name: unknown): Promise<{ index:
     const [guest] = guests.splice(index, 1);
     const removed = (state.removed[date] ??= []);
     if (!removed.includes(nameKey(guest.name))) removed.push(nameKey(guest.name));
-    await save(state);
+    await save(session, state);
     return { index, guest, state: publicState(state, workbook) };
   });
 }
@@ -291,32 +336,32 @@ export function removeGuest(dateValue: unknown, name: unknown): Promise<{ index:
  * until the date's winners are cleared, and excluded people never return.
  */
 export function resetList(dateValue: unknown): Promise<PublicState> {
-  return serialized(async () => {
-    const { state, workbook } = await load();
+  return transact(async (session) => {
+    const { state, workbook } = await load(session);
     const date = requireDate(state, workbook, dateValue);
-    await backup(state, "reset-list");
+    await backup(session, state, "reset-list");
     state.removed[date] = [];
     state.lists[date] = eligibleLists({ [date]: sourceOf(state, workbook).lists[date] }, state.winners, state.removed)[date];
-    await save(state);
+    await save(session, state);
     return publicState(state, workbook);
   });
 }
 
 export function setRemoveWinner(enabled: unknown): Promise<PublicState> {
-  return serialized(async () => {
-    const { state, workbook } = await load();
+  return transact(async (session) => {
+    const { state, workbook } = await load(session);
     if (enabled !== true) throw new UserError("Winners always leave the draw for their date.");
     state.removeWinner = true;
-    await save(state);
+    await save(session, state);
     return publicState(state, workbook);
   });
 }
 
 export function clearWinners(dateValue: unknown): Promise<PublicState> {
-  return serialized(async () => {
-    const { state, workbook } = await load();
+  return transact(async (session) => {
+    const { state, workbook } = await load(session);
     const date = requireDate(state, workbook, dateValue);
-    await backup(state, "clear-winners");
+    await backup(session, state, "clear-winners");
     /* The date's winners go back into its draw, once each: not those removed by hand or excluded for good. */
     const guests = (state.lists[date] ??= []);
     const present = new Set(guests.map((guest) => nameKey(guest.name)));
@@ -330,44 +375,175 @@ export function clearWinners(dateValue: unknown): Promise<PublicState> {
       guests.push(guest);
     }
     state.winners[date] = [];
-    await save(state);
+    await save(session, state);
     return publicState(state, workbook);
   });
 }
 
 /** Starts from an uploaded workbook. Winners are kept, and stay out of the draw if that setting is on. */
 export function replaceWorkbook(fileName: string, lists: Lists): Promise<PublicState> {
-  return serialized(async () => {
-    const { state, workbook } = await load();
-    await backup(state, "upload");
-    state.uploadedSource = { fileName: clean(fileName).slice(0, 120) || "Uploaded workbook", loadedAt: Date.now(), lists };
-    state.sourceId = listsId(lists);
-    state.lists = eligibleLists(lists, state.winners, state.removed);
-    await save(state);
+  return transact(async (session) => {
+    const { state, workbook } = await load(session);
+    await backup(session, state, "upload");
+    const ruled = applyRulesToLists(lists);
+    state.uploadedSource = { fileName: clean(fileName).slice(0, 120) || "Uploaded workbook", loadedAt: Date.now(), lists: ruled, origin: "upload" };
+    state.sourceId = listsId(ruled);
+    state.lists = eligibleLists(ruled, state.winners, state.removed);
+    await save(session, state);
     return publicState(state, workbook);
   });
 }
 
 /** Goes back to the workbook in the data folder after an upload. Winners are kept. */
 export function restoreDataWorkbook(): Promise<PublicState> {
-  return serialized(async () => {
-    const { state, workbook } = await load();
+  return transact(async (session) => {
+    const { state, workbook } = await load(session);
     if (workbook.id === NO_WORKBOOK.id) throw new UserError("There is no workbook in the data folder. Upload one instead.", 409);
     if (!state.uploadedSource) return publicState(state, workbook);
-    await backup(state, "data-workbook");
+    await backup(session, state, "data-workbook");
     state.uploadedSource = null;
     state.sourceId = workbook.id;
     state.lists = eligibleLists(workbook.lists, state.winners, state.removed);
-    await save(state);
+    await save(session, state);
     return publicState(state, workbook);
+  });
+}
+
+/* ---------------------------------------------------------------- import into the database (npm run db:import) */
+
+export interface LocalImport {
+  /** The organisers' workbook from the data folder, read under the rules below. */
+  workbook: SourceWorkbook;
+  /** data/participant-rules.json, or null. */
+  rules: unknown | null;
+  /** data/state.json: the results confirmed on this computer, or null. */
+  localState: unknown | null;
+  /** false: work everything out, report it, and save nothing. */
+  apply: boolean;
+}
+
+export interface LocalImportReport {
+  rules: "saved" | "unchanged" | "none";
+  workbook: "imported" | "unchanged";
+  /** What happened to the local results: brought in, already brought in earlier, or left out because the database already has its own. */
+  results: "imported" | "already-imported" | "database-has-results" | "none";
+  changed: boolean;
+  applied: boolean;
+  revision: number;
+  dates: { date: string; registered: number; inDraw: number; winners: number; removedByHand: number }[];
+}
+
+/** Thrown to roll a dry run back after it has been worked out. */
+export class DryRun extends Error {
+  readonly report: LocalImportReport;
+
+  constructor(report: LocalImportReport) {
+    super("dry run");
+    this.report = report;
+  }
+}
+
+/** The state without bookkeeping, for "did anything change". */
+const canonical = (state: StoredState) => {
+  const nonEmpty = <T>(record: Record<string, T[]>) => Object.fromEntries(Object.entries(record).filter(([, items]) => items.length));
+  return stableJson({
+    sourceId: state.sourceId,
+    source: state.uploadedSource && { ...state.uploadedSource, loadedAt: 0 },
+    lists: state.lists,
+    winners: nonEmpty(state.winners),
+    removed: nonEmpty(Object.fromEntries(Object.entries(state.removed).map(([date, keys]) => [date, [...keys].sort()]))),
+  });
+};
+
+/**
+ * Brings this computer's data into the database. Safe to run again: the rules and the workbook are
+ * written only when they differ, and the local results (winners, hand removals, lists) are brought
+ * in once, into a database that has no draw history of its own, so nothing recorded online is
+ * ever overwritten or brought back.
+ */
+export function importLocalData(input: LocalImport): Promise<LocalImportReport> {
+  return transact(async (session) => {
+    if (!session.setSetting || !session.getSetting || !session.hasHistory) throw new UserError("The import needs DATABASE_URL.", 400);
+
+    let rules: LocalImportReport["rules"] = "none";
+    if (input.rules !== null) {
+      rules = (await session.setSetting("participant_rules", input.rules)) ? "saved" : "unchanged";
+      installRules(input.rules);
+    }
+    const historyBefore = await session.hasHistory();
+    const { state } = await load(session);
+    const next = clone(state);
+
+    const book = input.workbook;
+    /* Stored names are whitespace-normalised (see parseStoredState): compare like with like. */
+    const fileName = clean(book.fileName).slice(0, 120) || "Imported workbook";
+    let workbook: LocalImportReport["workbook"] = "unchanged";
+    if (!(next.uploadedSource?.origin === "import" && next.sourceId === book.id && next.uploadedSource.fileName === fileName)) {
+      next.uploadedSource = { fileName, loadedAt: Date.now(), lists: clone(book.lists), origin: "import", duplicatesRemoved: book.duplicatesRemoved };
+      next.sourceId = book.id;
+      next.lists = eligibleLists(book.lists, next.winners, next.removed);
+      workbook = "imported";
+    }
+
+    let results: LocalImportReport["results"] = "none";
+    if (input.localState !== null) {
+      let local: StoredState;
+      try {
+        local = parseStoredState(input.localState);
+      } catch {
+        throw new UserError("data/state.json cannot be read, so nothing was imported.", 400);
+      }
+      const fingerprint = createHash("sha256").update(stableJson({ sourceId: local.sourceId, lists: local.lists, winners: local.winners, removed: local.removed })).digest("hex");
+      const earlier = (await session.getSetting("local_results_import")) as { fingerprint?: string } | null;
+      if (earlier?.fingerprint === fingerprint) {
+        results = "already-imported";
+      } else if (earlier || historyBefore) {
+        results = "database-has-results";
+      } else {
+        next.winners = mergeWinners(next.winners, local.winners);
+        next.removed = Object.fromEntries(
+          [...new Set([...Object.keys(next.removed), ...Object.keys(local.removed)])].map((date) => [date, [...new Set([...(next.removed[date] ?? []), ...(local.removed[date] ?? [])])]]),
+        );
+        /* Saved from this same workbook: keep its lists exactly (order, guests added by hand). */
+        if (local.sourceId === book.id && !local.uploadedSource) next.lists = clone(local.lists);
+        await session.setSetting("local_results_import", { fingerprint, importedAt: new Date().toISOString(), localRevision: local.revision });
+        results = "imported";
+      }
+    }
+
+    /* Whatever came in: nobody who has won, was removed or is excluded is in the draw. */
+    next.lists = eligibleLists(next.lists, next.winners, next.removed);
+    const changed = canonical(next) !== canonical(state);
+    if (changed) {
+      await backup(session, state, "db-import");
+      await save(session, next);
+    }
+    const final = changed ? next : state;
+    const report: LocalImportReport = {
+      rules,
+      workbook,
+      results,
+      changed,
+      applied: input.apply,
+      revision: final.revision,
+      dates: sortDates(Object.keys(final.uploadedSource?.lists ?? {})).map((date) => ({
+        date,
+        registered: final.uploadedSource?.lists[date]?.length ?? 0,
+        inDraw: final.lists[date]?.length ?? 0,
+        winners: final.winners[date]?.length ?? 0,
+        removedByHand: final.removed[date]?.length ?? 0,
+      })),
+    };
+    if (!input.apply) throw new DryRun(report);
+    return report;
   });
 }
 
 /* ---------------------------------------------------------------- backup and import */
 
 export function exportBackup(): Promise<{ format: "lucky-staff-next/backup"; version: 1; exportedAt: string; state: StoredState }> {
-  return serialized(async () => {
-    const { state } = await load();
+  return transact(async (session) => {
+    const { state } = await load(session);
     return { format: "lucky-staff-next/backup", version: 1, exportedAt: new Date().toISOString(), state };
   });
 }
@@ -379,8 +555,8 @@ export function exportBackup(): Promise<{ format: "lucky-staff-next/backup"; ver
  * With `apply` false it only reports what would change.
  */
 export function importState(payload: unknown, apply: boolean): Promise<{ summary: ImportSummary; state: PublicState }> {
-  return serialized(async () => {
-    const { state, workbook } = await load();
+  return transact(async (session) => {
+    const { state, workbook } = await load(session);
     const incoming = parseImport(payload);
     const next = clone(state);
 
@@ -395,6 +571,10 @@ export function importState(payload: unknown, apply: boolean): Promise<{ summary
       next.sourceId = listsId(incoming.uploadedSource.lists);
       next.lists = clone(incoming.lists);
       sameWorkbook = true;
+    } else if (workbook.id === NO_WORKBOOK.id) {
+      /* No data folder (database): the registered lists stay; the backup's lists apply if made from them. */
+      sameWorkbook = Boolean(state.uploadedSource) && incoming.sourceId === state.sourceId;
+      next.lists = sameWorkbook ? clone(incoming.lists) : eligibleLists(sourceOf(state, workbook).lists, next.winners, next.removed);
     } else if (incoming.sourceId === workbook.id) {
       next.uploadedSource = null;
       next.sourceId = workbook.id;
@@ -426,9 +606,9 @@ export function importState(payload: unknown, apply: boolean): Promise<{ summary
     };
     if (!apply) return { summary, state: publicState(state, workbook) };
 
-    await backup(state, "import");
+    await backup(session, state, "import");
     next.revision = state.revision;
-    await save(next);
+    await save(session, next);
     return { summary, state: publicState(next, workbook) };
   });
 }
@@ -489,13 +669,22 @@ function parseWinners(input: unknown): WinnersByDate {
 
 function parseStoredState(input: unknown): StoredState {
   const record = input as Record<string, unknown>;
+  if (record && typeof record === "object" && "unreadable" in record) throw new Error("Unreadable state.");
   if (record?.format !== "lucky-staff-next/state" || record.version !== 1) throw new Error("Unknown state format.");
   const uploaded = record.uploadedSource as Record<string, unknown> | null;
   return {
     format: "lucky-staff-next/state",
     version: 1,
     sourceId: String(record.sourceId ?? ""),
-    uploadedSource: uploaded ? { fileName: clean(uploaded.fileName) || "Uploaded workbook", loadedAt: Number(uploaded.loadedAt) || 0, lists: parseLists(uploaded.lists) } : null,
+    uploadedSource: uploaded
+      ? {
+          fileName: clean(uploaded.fileName) || "Uploaded workbook",
+          loadedAt: Number(uploaded.loadedAt) || 0,
+          lists: parseLists(uploaded.lists),
+          origin: uploaded.origin === "import" ? "import" : "upload",
+          duplicatesRemoved: Number(uploaded.duplicatesRemoved) || 0,
+        }
+      : null,
     lists: parseLists(record.lists),
     winners: parseWinners(record.winners),
     removed: parseRemoved(record.removed),

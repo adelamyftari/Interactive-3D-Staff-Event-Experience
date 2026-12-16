@@ -3,7 +3,7 @@ import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Guest, Lists } from "../../types/guests";
 import { clean, nameKey } from "../guests.ts";
-import { DATA_DIR } from "./data-dir.ts";
+import { DATA_DIR, storageKind } from "./data-dir.ts";
 
 /**
  * Standing decisions of the organisers about who takes part, kept in the private data folder
@@ -15,9 +15,10 @@ import { DATA_DIR } from "./data-dir.ts";
  * a restored backup and a guest added by hand), so an excluded person can never come back into a
  * draw by any route. Winner history is left as it was recorded.
  *
- * Where the data folder cannot hold the file (a fresh Railway volume), the same JSON can be given
- * in the PARTICIPANT_RULES environment variable instead. The file wins when both exist.
- * Without either there are no rules.
+ * With a database, the rules are stored in it (npm run db:import copies this file there) and read
+ * with the party data in every request; the file is not read by the server then.
+ * Where neither is available (a fresh Railway volume), the same JSON can be given in the
+ * PARTICIPANT_RULES environment variable. Without any of these there are no rules.
  */
 
 export interface ParticipantRules {
@@ -38,13 +39,47 @@ const strings = (value: unknown, field: string, source: string): string[] => {
   return value.map(clean).filter(Boolean);
 };
 
-/** Where the rules come from now: the file (by its date and size), else the environment variable (by its content). */
-function rulesSource(): { version: string; source: string; read: () => string } | null {
+/* Rules handed over by the database (or the import script), which win over everything else. */
+let installed: { version: string; text: string } | null = null;
+
+/** Sets the rules from the database for this server instance; null falls back to the environment. */
+export function installRules(record: unknown): void {
+  if (record === null || record === undefined) {
+    installed = null;
+    return;
+  }
+  const text = JSON.stringify(record);
+  installed = { version: `db:${createHash("sha256").update(text).digest("hex").slice(0, 16)}`, text };
+}
+
+/** Reads and checks a rules file, for the import script. */
+export function readRulesFile(): unknown | null {
+  let text: string;
   try {
-    const { mtimeMs, size } = statSync(/*turbopackIgnore: true*/ RULES_FILE);
-    return { version: `file:${mtimeMs}:${size}`, source: RULES_FILE, read: () => readFileSync(/*turbopackIgnore: true*/ RULES_FILE, "utf8") };
+    text = readFileSync(/*turbopackIgnore: true*/ RULES_FILE, "utf8");
   } catch {
-    /* No file: look at the environment. */
+    return null;
+  }
+  const record: unknown = JSON.parse(text);
+  installRules(record);
+  currentRules();
+  return record;
+}
+
+/** Where the rules come from now: the database, else the file (by its date and size), else the environment variable. */
+function rulesSource(): { version: string; source: string; read: () => string } | null {
+  if (installed) {
+    const { version, text } = installed;
+    return { version, source: "the participant rules in the database", read: () => text };
+  }
+  /* With a database, the server never reads the rules file: the database holds the imported copy. */
+  if (storageKind() !== "database") {
+    try {
+      const { mtimeMs, size } = statSync(/*turbopackIgnore: true*/ RULES_FILE);
+      return { version: `file:${mtimeMs}:${size}`, source: RULES_FILE, read: () => readFileSync(/*turbopackIgnore: true*/ RULES_FILE, "utf8") };
+    } catch {
+      /* No file: look at the environment. */
+    }
   }
   const text = process.env.PARTICIPANT_RULES?.trim();
   if (!text) return null;
