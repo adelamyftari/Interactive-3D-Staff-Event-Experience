@@ -1,36 +1,131 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Lucky Staff Member
 
-## Getting Started
+The staff party prize draw: a real-time 3D slot machine (Next.js, React Three Fiber, GSAP) whose
+name reel stops on a winner drawn fairly by the local server.
 
-First, run the development server:
+Everything runs on the presentation computer. The guest workbook, the winners and the backups stay
+in the `data/` folder, which is never served to the browser, never built into the page and never
+committed to Git.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+## Running it on the evening
+
+```
+npm install        # once
+npm run build      # once, and after any code change
+npm start          # then open http://127.0.0.1:3000
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+`npm start` only listens on this computer (`127.0.0.1`). No internet connection is needed: the font,
+the 3D models and the sounds are all part of the app.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Controls:
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+- **Space** or **Enter**, a click on the lever knob, or dragging the lever down: draw.
+- **Escape**: close the winner or the guest list. **M**: sound on or off. In full screen, hold
+  Escape to leave it (a short press only closes things, so it cannot end full screen by accident).
+- **Full screen** and **Guest list** are in the bottom-right corner.
 
-## Learn More
+If the computer is slow, the app lowers its own quality between draws: first the far background
+objects, then the resolution, then the glow. To start lower straight away, open
+`http://127.0.0.1:3000/?quality=3` (0 is the best, 5 the lightest).
 
-To learn more about Next.js, take a look at the following resources:
+## The guest workbook
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+Put exactly one `.xlsx` file in `data/` (see `data/` in `.gitignore`). The format is the organisers'
+workbook: one sheet per casino (ICT, ACT, GCT, GCD, Administration), a header row with
+"Name Surname", "Department" and one column per date written `16.12.2026`, and ✅ where a guest
+comes. Repeated names on the same date are counted once.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Check it before the evening:
 
-## Deploy on Vercel
+```
+npm run check-data
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+It prints only the number of guests per date and exits with an error if they differ from the
+expected 185 (16 Dec), 203 (17 Dec) and 59 (18 Dec). These numbers are never shown on the main
+screen; the Guest list panel shows them.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+A workbook can also be uploaded from the Guest list panel (Data and backup). It replaces the guest
+lists. Winners are kept and stay out of the draw.
+
+### Participant rules
+
+`data/participant-rules.json` (private, next to the workbook) holds the organisers' standing
+decisions: departments and people who never take part, and names to show differently. They apply
+to every list the app reads (the workbook, an uploaded workbook, an imported backup, a guest added
+by hand), so an excluded person can never return to a draw. Names live in this file, never in the
+source code.
+
+```json
+{ "excludedDepartments": ["Executive Board"], "excludedNames": ["…"], "renames": { "Long Name": "Short Name" } }
+```
+
+## The draw
+
+- The winner is drawn on the server with `crypto.randomInt` among the guests still in the draw for
+  the chosen date, and recorded **before** the reel moves. The reel is then told where to stop; it
+  never decides anything.
+- One draw at a time: the lever only works when the machine is idle, the server serializes all
+  changes, and a repeated request (for example after a network retry) returns the same winner
+  instead of drawing again.
+- A winner leaves that date's draw at once and cannot be drawn again on that date until its
+  winners are cleared. Dates are independent: each has its own list and its own winners.
+- **Clear winners** (Guest list → Winners) asks for confirmation, clears that date's winner history
+  and puts those winners back into its draw, once each. People removed by hand and excluded
+  people are never brought back by it.
+- **Restore to the workbook** (Data and backup) brings back the people removed by hand on that
+  date; winners stay out until the winners are cleared.
+
+## Data, history and backups
+
+- `data/state.json` holds the current lists, the winners and who was removed by hand, per date. It is written atomically.
+- Before every change that removes information (clearing winners, restoring a list, uploading a
+  workbook, importing), the previous state is copied to `data/backups/` (the last 60 are kept).
+- Winner history is never reset automatically. If the workbook in `data/` changes, the lists are
+  rebuilt from it and the winners are kept (a backup is taken first).
+- **Download a backup** (Guest list → Data and backup) saves everything as one JSON file;
+  **Import a backup** shows what would change and asks before applying. Imports merge winners,
+  never replace them.
+
+### Bringing over the previous single-page version
+
+The previous version kept its history in the browser's storage for that HTML file, which this app
+cannot read (a different origin). To move it:
+
+1. In the browser where the old page was used, open `tools/export-previous-version.html`
+   (double-click it; it works offline and sends nothing anywhere).
+2. Save the file it offers (`lucky-staff-previous-version.json`).
+3. Here: Guest list → Data and backup → Import a backup, check the preview, then Import.
+
+## Privacy
+
+- The API answers only requests to `localhost`/`127.0.0.1` from this app's own page; other
+  websites open in the same browser cannot read or change anything.
+- `data/`, Excel files, exports and backups are ignored by Git (`.gitignore`). Do not commit or
+  upload them.
+- For tests, point the server at a folder of invented data, for example in PowerShell:
+  `$env:LUCKY_DATA_DIR="C:\path\to\test-data"; npm start`. The real `data/` folder and its winner
+  history are then not touched.
+
+## Development
+
+```
+npm run dev        # http://127.0.0.1:3000
+npm run typecheck
+npm run lint
+npm run build
+```
+
+Code layout:
+
+- `src/app/api/*`: local API routes (state, draw, guests, settings, winners, workbook, backup).
+- `src/lib/server/*`: workbook parsing (ExcelJS), validation, persistence and the draw.
+- `src/components/scene`: canvas, camera, lights, post-processing, adaptive quality.
+- `src/components/machine`: the cabinet geometry and materials; `environment`: room, dice,
+  coins and chips; `reel`: the HTML name reel laid over the machine's window.
+- `src/components/animations`: the director (entrance, lever, spin, landing, winner).
+- `src/components/ui`, `src/components/winner`: the page around the scene.
+- `src/store`: page state (Zustand). Per-frame motion lives outside React.
+
+The typeface is Manrope (SIL Open Font License, `src/fonts/OFL-Manrope.txt`), bundled locally.

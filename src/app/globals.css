@@ -1,0 +1,281 @@
+@import "tailwindcss";
+
+:root {
+  --room: #1a0609;
+  --ink: #ece4d3;
+  --ink-2: rgb(236 228 211 / 0.62);
+  --ink-3: rgb(236 228 211 / 0.38);
+  --line: rgb(236 228 211 / 0.13);
+  --line-strong: rgb(236 228 211 / 0.28);
+  --brass: #c9ab78;
+  --burgundy: #5b0f1e;
+  --wine: #8c2335;
+  --panel: #1a080b;
+  --reel-ink: #150f11;
+}
+
+@theme inline {
+  --font-sans: var(--font-manrope), "Segoe UI", sans-serif;
+  --color-room: var(--room);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-brass: var(--brass);
+  --color-wine: var(--wine);
+  --color-panel: var(--panel);
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--room);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+}
+
+body {
+  user-select: none;
+}
+
+::selection {
+  background: rgb(140 35 53 / 0.6);
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 1px solid var(--ink-2);
+  outline-offset: 4px;
+}
+
+input,
+textarea {
+  user-select: text;
+}
+
+/* ------------------------------------------------------------------ reel */
+
+/* Laid over the machine's window by ReelSync, sized as on screen so the type stays sharp. */
+.reel {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+  container-type: size;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+  opacity: calc(1 - var(--dim, 0) * 0.7);
+}
+
+.reel-drum {
+  position: absolute;
+  inset: 0;
+}
+
+/* Each row is one face of the drum: a third of the window, centred, then moved by the reel. */
+.reel-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 33cqh;
+  margin-top: -16.5cqh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  visibility: hidden;
+  will-change: transform, opacity;
+  /* Each face of the strip is its own section: a little shading towards its edges, like a printed band. */
+  background: linear-gradient(to bottom, rgb(58 30 22 / 0.08), rgb(58 30 22 / 0) 18%, rgb(58 30 22 / 0) 82%, rgb(58 30 22 / 0.08));
+}
+
+/* The seam between two sections: one fine engraved line with a faint highlight under it, fading at the ends. */
+.reel-row::before {
+  content: "";
+  position: absolute;
+  left: 4%;
+  right: 4%;
+  top: 0;
+  height: 1px;
+  background: linear-gradient(to right, rgb(60 32 26 / 0), rgb(60 32 26 / 0.42) 12%, rgb(60 32 26 / 0.42) 88%, rgb(60 32 26 / 0));
+  box-shadow: 0 1px 0 rgb(255 250 238 / 0.5);
+}
+
+/* The drum's roundness: the strip falls into shade above and below the middle. */
+.reel-shade {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to bottom, rgb(30 8 10 / 0.34), rgb(30 8 10 / 0.07) 17%, rgb(30 8 10 / 0) 28%, rgb(30 8 10 / 0) 72%, rgb(30 8 10 / 0.07) 83%, rgb(30 8 10 / 0.34));
+}
+
+/* The pay line: two brass rails and pointers framing the middle name. */
+.reel-payline {
+  --rail: max(2px, 1.1cqh);
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 34cqh;
+  margin-top: -17cqh;
+  border-block: var(--rail) solid transparent;
+  border-image: linear-gradient(to right, #7a5a2c, #e9cf96 18%, #b8945a 50%, #e9cf96 82%, #7a5a2c) 1;
+  box-shadow: inset 0 0.5cqh 2.5cqh -1cqh rgb(70 40 20 / 0.16), inset 0 -0.5cqh 2.5cqh -1cqh rgb(70 40 20 / 0.16);
+  transition: box-shadow 0.8s ease;
+}
+
+.reel-payline::before,
+.reel-payline::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  width: 4.4cqh;
+  height: 8.5cqh;
+  margin-top: -4.25cqh;
+  background: linear-gradient(to bottom, #f0d9a4, #a37d45);
+  filter: drop-shadow(0 0.3cqh 0.4cqh rgb(30 10 8 / 0.5));
+}
+
+.reel-payline::before {
+  left: 0;
+  clip-path: polygon(0 0, 100% 50%, 0 100%);
+}
+
+.reel-payline::after {
+  right: 0;
+  clip-path: polygon(100% 0, 0 50%, 100% 100%);
+}
+
+.reel.is-won .reel-payline {
+  box-shadow: inset 0 0 6cqh rgb(255 196 120 / 0.24);
+}
+
+.reel-name {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-weight: 700;
+  font-size: min(17cqh, calc(86cqw / var(--w, 10)));
+  line-height: 1;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+  color: var(--reel-ink);
+  /* Motion smear: a vertical echo of the letters that only appears at speed. */
+  text-shadow:
+    0 calc(var(--smear, 0) * 0.1em) calc(var(--smear, 0) * 0.06em) rgb(27 20 22 / calc(var(--smear, 0) * 0.34)),
+    0 calc(var(--smear, 0) * -0.1em) calc(var(--smear, 0) * 0.06em) rgb(27 20 22 / calc(var(--smear, 0) * 0.34));
+  transition: color 0.7s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+.reel-name.is-two-lines {
+  font-size: min(10cqh, calc(86cqw / var(--w, 10)));
+  line-height: 1.04;
+}
+
+.reel-row.is-won .reel-name {
+  color: var(--burgundy);
+}
+
+/* ------------------------------------------------------------------ text links */
+
+/* Plain words with a hairline that draws in on hover; GSAP adds the press response. */
+.quiet-link {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink-3);
+  transition: color 0.3s ease;
+}
+
+.quiet-link::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -5px;
+  height: 1px;
+  background: currentColor;
+  transform: scaleX(0);
+  transform-origin: right;
+  transition: transform 0.45s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+.quiet-link:hover,
+.quiet-link:focus-visible,
+.quiet-link[aria-pressed="true"] {
+  color: var(--ink);
+}
+
+.quiet-link:hover::after,
+.quiet-link:focus-visible::after {
+  transform: scaleX(1);
+  transform-origin: left;
+}
+
+/* The winner's two actions: a fine brass outline for "Next draw", the plain word for "Close". */
+.winner-action {
+  padding: 1.05vh 1.5vw 1.05vh calc(1.5vw + 0.18em);
+  border: 1px solid transparent;
+  border-radius: 999px;
+  color: var(--ink-2);
+  text-transform: uppercase;
+  transition: color 0.35s ease, border-color 0.35s ease, background-color 0.35s ease;
+}
+
+.winner-action::after {
+  display: none;
+}
+
+.winner-action.is-primary {
+  border-color: rgb(201 171 120 / 0.42);
+  background: rgb(201 171 120 / 0.06);
+  color: #f3e3c3;
+}
+
+.winner-action:hover,
+.winner-action:focus-visible {
+  color: var(--ink);
+  border-color: rgb(201 171 120 / 0.3);
+}
+
+.winner-action.is-primary:hover,
+.winner-action.is-primary:focus-visible {
+  border-color: rgb(201 171 120 / 0.8);
+  background: rgb(201 171 120 / 0.12);
+}
+
+.quiet-link:disabled {
+  color: rgb(236 228 211 / 0.2);
+}
+
+.quiet-link:disabled::after {
+  display: none;
+}
+
+/* Scrollbars in the guest panel: thin and quiet. */
+.panel-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(236 228 211 / 0.18) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
+}

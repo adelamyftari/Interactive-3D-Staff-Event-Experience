@@ -39,3 +39,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# private employee data: the workbook, saved draw state, backups and exports
+/data/
+*.xlsx
+*.xls
+*.csv
+lucky-staff-*.json

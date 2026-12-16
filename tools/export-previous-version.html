@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Export from the previous Lucky Staff Member page</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.55 system-ui, sans-serif; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0d0a0b; color: #ece4d6; }
+  main { width: min(36rem, calc(100vw - 3rem)); }
+  h1 { font-size: 1.6rem; font-weight: 650; letter-spacing: -.01em; margin: 0 0 .6rem; }
+  p { color: rgb(236 228 214 / .72); margin: 0 0 1rem; }
+  table { width: 100%; border-collapse: collapse; margin: 1.4rem 0; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: .45rem 0; border-bottom: 1px solid rgb(236 228 214 / .12); font-weight: 500; }
+  th { color: rgb(236 228 214 / .5); font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; }
+  button { font: inherit; font-weight: 600; padding: .7rem 1.3rem; border: 1px solid #ece4d6; border-radius: 2px; background: #ece4d6; color: #120d0e; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  .note { font-size: .88rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Export from the previous page</h1>
+  <p>This reads the guest lists, winners and settings that the previous Lucky Staff Member page saved in this browser, and saves them as a file. Nothing is sent anywhere.</p>
+  <p class="note">Open this file in the same browser that ran the previous page (Chrome or Edge), by double-clicking it. Then import the file in the new application: Guest list → Backup → Import.</p>
+  <div id="summary"></div>
+  <button id="export" type="button" disabled>Save export file</button>
+</main>
+<script>
+  const KEY = "lucky-staff-member:v1";
+  const summary = document.getElementById("summary");
+  const button = document.getElementById("export");
+  const cell = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
+
+  let data = null;
+  try {
+    data = JSON.parse(localStorage.getItem(KEY));
+  } catch {
+    data = null;
+  }
+
+  if (!data || typeof data !== "object" || !data.lists) {
+    summary.append(cell("p", location.protocol === "file:"
+      ? "Nothing was found. This browser has no saved state from the previous page."
+      : "Open this file directly from the folder (as a file), not from a web server."));
+  } else {
+    const table = document.createElement("table");
+    const head = table.createTHead().insertRow();
+    for (const label of ["Date", "In the draw", "Winners"]) head.append(cell("th", label));
+    const dates = [...new Set([...Object.keys(data.lists), ...Object.keys(data.winners ?? {})])].sort((a, b) =>
+      a.split(".").reverse().join("").localeCompare(b.split(".").reverse().join("")));
+    for (const date of dates) {
+      const row = table.insertRow();
+      row.append(cell("td", date), cell("td", String(data.lists[date]?.length ?? 0)), cell("td", String(data.winners?.[date]?.length ?? 0)));
+    }
+    summary.append(table);
+    button.disabled = false;
+  }
+
+  button.addEventListener("click", () => {
+    const file = { format: "lucky-staff-member/browser-storage", key: KEY, exportedAt: new Date().toISOString(), data };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(file)], { type: "application/json" }));
+    const link = Object.assign(document.createElement("a"), { href: url, download: "lucky-staff-previous-version.json" });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+</script>
+</body>
+</html>
