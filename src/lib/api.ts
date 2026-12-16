@@ -1,16 +1,22 @@
 import type { DrawResult, Guest, ImportSummary, PublicState } from "../types/guests";
 
-/** Calls to this computer's own server. Nothing here ever leaves the machine. */
+/** Calls to this application's own server (on this computer, or the signed-in deployment). */
 
 async function call<T>(url: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
     response = await fetch(url, { cache: "no-store", credentials: "same-origin", ...init });
   } catch {
-    throw new Error("The local server is not running. Start it with npm start.");
+    throw new Error("The server could not be reached. Check that it is running.");
+  }
+  /* The session ended (or never started): sign in again, then come back here. */
+  if (response.status === 401) {
+    const back = window.location.pathname + window.location.search;
+    window.location.assign(back === "/" ? "/login" : `/login?next=${encodeURIComponent(back)}`);
+    throw new Error("Please sign in.");
   }
   const body = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(body?.error ?? `The local server answered ${response.status}.`);
+  if (!response.ok) throw new Error(body?.error ?? `The server answered ${response.status}.`);
   return body as T;
 }
 

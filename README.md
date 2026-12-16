@@ -3,8 +3,9 @@
 The staff party prize draw: a real-time 3D slot machine (Next.js, React Three Fiber, GSAP) whose
 name reel stops on a winner drawn fairly by the local server.
 
-Everything runs on the presentation computer. The guest workbook, the winners and the backups stay
-in the `data/` folder, which is never served to the browser, never built into the page and never
+It runs on the presentation computer, or on Railway behind a password (see "Deploying to Railway").
+The guest workbook, the winners and the backups stay in a private data folder (`data/` here, a
+Railway volume there), which is never served to the browser, never built into the page and never
 committed to Git.
 
 ## Running it on the evening
@@ -15,7 +16,7 @@ npm run build      # once, and after any code change
 npm start          # then open http://127.0.0.1:3000
 ```
 
-`npm start` only listens on this computer (`127.0.0.1`). No internet connection is needed: the font,
+`npm start` only listens on this computer (`127.0.0.1`) unless it runs on Railway. No internet connection is needed: the font,
 the 3D models and the sounds are all part of the app.
 
 Controls:
@@ -98,10 +99,38 @@ cannot read (a different origin). To move it:
 2. Save the file it offers (`lucky-staff-previous-version.json`).
 3. Here: Guest list → Data and backup → Import a backup, check the preview, then Import.
 
+## Deploying to Railway
+
+Railway runs `npm run build` and `npm start` (see `railway.json`). `npm start` notices Railway and
+listens on `0.0.0.0` and the port Railway assigns in `PORT`.
+
+1. **Volume** (service → Settings → Volumes → Add volume): mount path `/data`. Railway then sets
+   `RAILWAY_VOLUME_MOUNT_PATH`, and the app keeps `state.json` and its backups there, so winners and
+   list changes survive restarts and redeploys. Without a volume the app refuses to show or change
+   any data. Keep the service at one replica: the draw queue is in one process.
+2. **Variables** (service → Variables):
+
+   | Variable | Value |
+   | --- | --- |
+   | `APP_PASSWORD` | the password for the page, at least 10 characters |
+   | `SESSION_SECRET` | at least 32 random characters, e.g. `openssl rand -base64 48` |
+   | `PARTICIPANT_RULES` | the content of `data/participant-rules.json`, on one line |
+
+   Without `APP_PASSWORD` and `SESSION_SECRET` a Railway deployment shows nothing.
+   Changing `SESSION_SECRET` signs everyone out.
+3. **Health check**: `/api/health` (set in `railway.json`). It says only `{"ok":true}`.
+4. **Guest workbook**: it is never in the repository. After the first deploy, open the site, sign in,
+   then Guest list → Data and backup → **Upload a workbook**. The lists are kept on the volume.
+   To move the winners recorded on this computer, download a backup here and import it there
+   (Data and backup → Import a backup).
+
 ## Privacy
 
-- The API answers only requests to `localhost`/`127.0.0.1` from this app's own page; other
-  websites open in the same browser cannot read or change anything.
+- Every page and every data endpoint needs a session: on Railway, the password (a signed,
+  HttpOnly cookie for 12 hours; repeated wrong passwords from one address are refused for 15
+  minutes); on this computer without `APP_PASSWORD`, a request to `localhost`/`127.0.0.1`.
+  Only this app's own pages may send requests; other websites open in the same browser cannot read
+  or change anything.
 - `data/`, Excel files, exports and backups are ignored by Git (`.gitignore`). Do not commit or
   upload them.
 - For tests, point the server at a folder of invented data, for example in PowerShell:

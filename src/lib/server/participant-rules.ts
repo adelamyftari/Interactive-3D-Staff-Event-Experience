@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Guest, Lists } from "../../types/guests";
@@ -12,7 +13,11 @@ import { DATA_DIR } from "./data-dir.ts";
  *
  * They apply to every list the application reads (the data folder workbook, an uploaded workbook,
  * a restored backup and a guest added by hand), so an excluded person can never come back into a
- * draw by any route. Winner history is left as it was recorded. Without the file there are no rules.
+ * draw by any route. Winner history is left as it was recorded.
+ *
+ * Where the data folder cannot hold the file (a fresh Railway volume), the same JSON can be given
+ * in the PARTICIPANT_RULES environment variable instead. The file wins when both exist.
+ * Without either there are no rules.
  */
 
 export interface ParticipantRules {
@@ -23,40 +28,50 @@ export interface ParticipantRules {
   renames: Map<string, string>;
 }
 
-const RULES_FILE = path.join(DATA_DIR, "participant-rules.json");
+const RULES_FILE = path.join(/*turbopackIgnore: true*/ DATA_DIR, "participant-rules.json");
 const NONE: ParticipantRules = { version: "none", excludedDepartments: new Set(), excludedNames: new Set(), renames: new Map() };
 let cached: ParticipantRules = NONE;
 
-const strings = (value: unknown, field: string): string[] => {
+const strings = (value: unknown, field: string, source: string): string[] => {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) throw new Error(`${field} in ${RULES_FILE} must be a list of names.`);
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) throw new Error(`${field} in ${source} must be a list of names.`);
   return value.map(clean).filter(Boolean);
 };
 
-/** The rules as the file says now; read again only when the file changes. */
-export function currentRules(): ParticipantRules {
-  let version: string;
+/** Where the rules come from now: the file (by its date and size), else the environment variable (by its content). */
+function rulesSource(): { version: string; source: string; read: () => string } | null {
   try {
-    const { mtimeMs, size } = statSync(RULES_FILE);
-    version = `${mtimeMs}:${size}`;
+    const { mtimeMs, size } = statSync(/*turbopackIgnore: true*/ RULES_FILE);
+    return { version: `file:${mtimeMs}:${size}`, source: RULES_FILE, read: () => readFileSync(/*turbopackIgnore: true*/ RULES_FILE, "utf8") };
   } catch {
-    return (cached = NONE);
+    /* No file: look at the environment. */
   }
-  if (cached.version === version) return cached;
+  const text = process.env.PARTICIPANT_RULES?.trim();
+  if (!text) return null;
+  return { version: `env:${createHash("sha256").update(text).digest("hex").slice(0, 16)}`, source: "PARTICIPANT_RULES", read: () => text };
+}
+
+/** The rules as they stand now; read again only when they change. */
+export function currentRules(): ParticipantRules {
+  const found = rulesSource();
+  if (!found) return (cached = NONE);
+  if (cached.version === found.version) return cached;
+  const { version, source } = found;
   let record: Record<string, unknown>;
   try {
-    record = JSON.parse(readFileSync(RULES_FILE, "utf8"));
+    record = JSON.parse(found.read());
   } catch {
-    throw new Error(`${RULES_FILE} cannot be read. Fix it or restore it from a backup.`);
+    throw new Error(`${source} cannot be read as JSON. Fix it or restore it from a backup.`);
   }
+  if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error(`${source} must be a JSON object.`);
   const renames = record.renames ?? {};
   if (typeof renames !== "object" || Array.isArray(renames) || !Object.values(renames).every((to) => typeof to === "string" && clean(to))) {
-    throw new Error(`renames in ${RULES_FILE} must map each old name to a new one.`);
+    throw new Error(`renames in ${source} must map each old name to a new one.`);
   }
   cached = {
     version,
-    excludedDepartments: new Set(strings(record.excludedDepartments, "excludedDepartments").map((department) => department.toLowerCase())),
-    excludedNames: new Set(strings(record.excludedNames, "excludedNames").map(nameKey)),
+    excludedDepartments: new Set(strings(record.excludedDepartments, "excludedDepartments", source).map((department) => department.toLowerCase())),
+    excludedNames: new Set(strings(record.excludedNames, "excludedNames", source).map(nameKey)),
     renames: new Map(Object.entries(renames as Record<string, string>).map(([from, to]) => [nameKey(from), clean(to)])),
   };
   return cached;

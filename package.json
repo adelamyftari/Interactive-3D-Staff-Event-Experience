@@ -6,10 +6,13 @@
   "scripts": {
     "dev": "next dev -H 127.0.0.1 -p 3000",
     "build": "next build",
-    "start": "next start -H 127.0.0.1 -p 3000",
+    "start": "node scripts/start.ts",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "check-data": "node scripts/check-data.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
   },
   "dependencies": {
     "@gsap/react": "^2.1.2",

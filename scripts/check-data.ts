@@ -4,10 +4,15 @@
  *
  * Usage: npm run check-data
  */
-import { loadWorkbook } from "../src/lib/server/workbook.ts";
+import { DATA_DIR, loadWorkbook, NO_WORKBOOK } from "../src/lib/server/workbook.ts";
 
 try {
-  const { fileName, validation } = await loadWorkbook();
+  const workbook = await loadWorkbook();
+  if (workbook.id === NO_WORKBOOK.id) {
+    console.error(`No .xlsx workbook found in ${DATA_DIR}.`);
+    process.exit(1);
+  }
+  const { fileName, validation } = workbook;
   console.log(`Workbook: ${fileName}`);
   for (const { date, expected, actual } of validation.dates) {
     const mark = expected === actual ? "ok" : `expected ${expected ?? "no list"}`;

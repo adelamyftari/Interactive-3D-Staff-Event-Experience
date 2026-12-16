@@ -405,12 +405,17 @@ function DataTab({ date, data }: { date: string | null; data: PublicState }) {
     }
   };
 
-  const source = data.source.kind === "upload" ? `Uploaded ${new Date(data.source.loadedAt).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}` : "From the data folder";
+  const source =
+    data.source.kind === "upload"
+      ? `Uploaded ${new Date(data.source.loadedAt).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`
+      : data.source.kind === "none"
+        ? "Upload the organisers' workbook to begin. It is kept on this server only."
+        : "From the data folder";
 
   return (
     <>
       <Section title="Guest workbook">
-        <p className="font-semibold break-words">{data.source.fileName}</p>
+        <p className="font-semibold break-words">{data.source.kind === "none" ? "No guest workbook yet" : data.source.fileName}</p>
         <p className="mt-1 text-[12.5px] text-ink-3">
           {source}
           {data.validation.duplicatesRemoved ? ` · ${data.validation.duplicatesRemoved} repeated name${data.validation.duplicatesRemoved === 1 ? "" : "s"} left out` : ""}
@@ -419,7 +424,7 @@ function DataTab({ date, data }: { date: string | null; data: PublicState }) {
           <QuietButton disabled={busy} onClick={() => workbookInput.current?.click()}>
             Upload a workbook
           </QuietButton>
-          {data.source.kind === "upload" && (
+          {data.source.kind === "upload" && data.hasDataWorkbook && (
             <ConfirmButton disabled={busy} confirm="Click again to switch" onConfirm={() => run(() => api.restoreDataWorkbook())}>
               Use the data folder workbook
             </ConfirmButton>

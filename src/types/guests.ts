@@ -22,7 +22,7 @@ export interface DataValidation {
   duplicatesRemoved: number;
 }
 
-/** Everything the page needs. Only the local server sends it; it is never built into the page. */
+/** Everything the page needs. Only the server sends it, to signed-in visitors; it is never built into the page. */
 export interface PublicState {
   revision: number;
   dates: string[];
@@ -33,7 +33,10 @@ export interface PublicState {
   registered: Record<string, number>;
   winners: WinnersByDate;
   removeWinner: boolean;
-  source: { kind: "workbook" | "upload"; fileName: string; loadedAt: number };
+  /** Whether the server's data folder holds a workbook (it does not on a fresh deployment). */
+  hasDataWorkbook: boolean;
+  /** "none": no guest list yet; upload the workbook in Guest list, Data and backup. */
+  source: { kind: "workbook" | "upload" | "none"; fileName: string; loadedAt: number };
   validation: DataValidation;
 }
 

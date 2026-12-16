@@ -36,18 +36,29 @@ export function validate(lists: Lists, duplicatesRemoved: number): DataValidatio
   return { ok: rows.every((row) => row.expected === row.actual), dates: rows, duplicatesRemoved };
 }
 
-async function findWorkbook(): Promise<string> {
+/**
+ * No workbook in the data folder (a fresh Railway volume: the private workbook is never in the
+ * repository). The page then opens without dates and the organiser uploads the workbook after
+ * signing in; its lists are kept in the saved state on the volume.
+ */
+export const NO_WORKBOOK: SourceWorkbook = {
+  id: "none",
+  fileName: "",
+  lists: {},
+  duplicatesRemoved: 0,
+  validation: { ok: true, dates: [], duplicatesRemoved: 0 },
+};
+
+async function findWorkbook(): Promise<string | null> {
   let files: string[];
   try {
-    files = await readdir(DATA_DIR);
+    files = await readdir(/*turbopackIgnore: true*/ DATA_DIR);
   } catch {
-    throw new Error(`The data folder is missing. Put the guest list workbook in ${DATA_DIR}.`);
+    return null;
   }
   const workbooks = files.filter((file) => /\.xlsx$/i.test(file) && !file.startsWith("~$"));
-  if (workbooks.length !== 1) {
-    throw new Error(workbooks.length ? "The data folder must hold exactly one .xlsx workbook." : `No .xlsx workbook found in ${DATA_DIR}.`);
-  }
-  return path.join(DATA_DIR, workbooks[0]);
+  if (workbooks.length > 1) throw new Error("The data folder must hold exactly one .xlsx workbook.");
+  return workbooks.length ? path.join(/*turbopackIgnore: true*/ DATA_DIR, workbooks[0]) : null;
 }
 
 type Cache = { key: string; workbook: SourceWorkbook };
@@ -56,12 +67,13 @@ const cache = globalThis as typeof globalThis & { __luckyWorkbook?: Cache };
 /** Reads the workbook in the data folder, again only when the file changes. It is never written. */
 export async function loadWorkbook(): Promise<SourceWorkbook> {
   const file = await findWorkbook();
-  const { mtimeMs, size } = await stat(file);
+  if (!file) return NO_WORKBOOK;
+  const { mtimeMs, size } = await stat(/*turbopackIgnore: true*/ file);
   /* The participant rules shape the lists too: a change to either file reads the workbook again. */
   const key = `${file}:${mtimeMs}:${size}:${currentRules().version}`;
   if (cache.__luckyWorkbook?.key === key) return cache.__luckyWorkbook.workbook;
 
-  const { lists, duplicates } = await parseWorkbook(await readFile(file));
+  const { lists, duplicates } = await parseWorkbook(await readFile(/*turbopackIgnore: true*/ file));
   const workbook: SourceWorkbook = {
     id: listsId(lists),
     fileName: path.basename(file),

@@ -5,7 +5,7 @@ import path from "node:path";
 import type { DrawResult, Guest, ImportSummary, Lists, PublicState, Winner, WinnersByDate } from "../../types/guests";
 import { clean, defaultDate, nameKey, sortDates } from "../guests.ts";
 import { applyRules, applyRulesToLists, currentRules, isExcluded } from "./participant-rules.ts";
-import { DATA_DIR, listsId, loadWorkbook, validate, type SourceWorkbook } from "./workbook.ts";
+import { DATA_DIR, listsId, loadWorkbook, NO_WORKBOOK, validate, type SourceWorkbook } from "./workbook.ts";
 
 /**
  * The saved state of the party: who is still in the draw, the winners and the settings.
@@ -45,8 +45,8 @@ export class UserError extends Error {
   }
 }
 
-const STATE_FILE = path.join(DATA_DIR, "state.json");
-const BACKUP_DIR = path.join(DATA_DIR, "backups");
+const STATE_FILE = path.join(/*turbopackIgnore: true*/ DATA_DIR, "state.json");
+const BACKUP_DIR = path.join(/*turbopackIgnore: true*/ DATA_DIR, "backups");
 const KEPT_BACKUPS = 60;
 const MAX_GUESTS_PER_DATE = 5000;
 const DATE = /^\d{2}\.\d{2}\.\d{4}$/;
@@ -65,17 +65,17 @@ function serialized<T>(task: () => Promise<T>): Promise<T> {
 /* ---------------------------------------------------------------- files */
 
 async function writeAtomically(file: string, text: string) {
-  await mkdir(path.dirname(file), { recursive: true });
+  await mkdir(/*turbopackIgnore: true*/ path.dirname(file), { recursive: true });
   const temporary = `${file}.${process.pid}.tmp`;
-  await writeFile(temporary, text, "utf8");
+  await writeFile(/*turbopackIgnore: true*/ temporary, text, "utf8");
   /* Windows can briefly lock a file that a virus scanner is reading: try again before giving up. */
   for (let attempt = 0; ; attempt++) {
     try {
-      await rename(temporary, file);
+      await rename(/*turbopackIgnore: true*/ temporary, file);
       return;
     } catch (error) {
       if (attempt >= 8) {
-        await rm(temporary, { force: true });
+        await rm(/*turbopackIgnore: true*/ temporary, { force: true });
         throw error;
       }
       await new Promise((resolve) => setTimeout(resolve, 40 * (attempt + 1)));
@@ -87,9 +87,9 @@ async function writeAtomically(file: string, text: string) {
 async function backup(state: StoredState, reason: string) {
   /* Milliseconds and the revision keep two backups in the same second apart; the name still sorts by time. */
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").replace(".", "-").replace("Z", "");
-  await writeAtomically(path.join(BACKUP_DIR, `state-${stamp}-r${state.revision}-${reason}.json`), JSON.stringify(state));
-  const files = (await readdir(BACKUP_DIR)).filter((file) => file.startsWith("state-")).sort();
-  await Promise.all(files.slice(0, Math.max(0, files.length - KEPT_BACKUPS)).map((file) => rm(path.join(BACKUP_DIR, file), { force: true })));
+  await writeAtomically(path.join(/*turbopackIgnore: true*/ BACKUP_DIR, `state-${stamp}-r${state.revision}-${reason}.json`), JSON.stringify(state));
+  const files = (await readdir(/*turbopackIgnore: true*/ BACKUP_DIR)).filter((file) => file.startsWith("state-")).sort();
+  await Promise.all(files.slice(0, Math.max(0, files.length - KEPT_BACKUPS)).map((file) => rm(/*turbopackIgnore: true*/ path.join(BACKUP_DIR, file), { force: true })));
 }
 
 async function save(state: StoredState) {
@@ -113,6 +113,9 @@ function eligibleLists(lists: Lists, winners: WinnersByDate, removed: Record<str
 const wonOn = (state: StoredState, date: string) => new Set((state.winners[date] ?? []).map((winner) => nameKey(winner.name)));
 
 function sourceOf(state: StoredState, workbook: SourceWorkbook) {
+  if (!state.uploadedSource && workbook.id === NO_WORKBOOK.id) {
+    return { kind: "none" as const, fileName: "", loadedAt: 0, lists: {} as Lists, validation: workbook.validation };
+  }
   if (!state.uploadedSource) {
     return { kind: "workbook" as const, fileName: workbook.fileName, loadedAt: 0, lists: workbook.lists, validation: workbook.validation };
   }
@@ -139,7 +142,7 @@ async function load(): Promise<{ state: StoredState; workbook: SourceWorkbook }>
   const workbook = await loadWorkbook();
   let text: string | null = null;
   try {
-    text = await readFile(STATE_FILE, "utf8");
+    text = await readFile(/*turbopackIgnore: true*/ STATE_FILE, "utf8");
   } catch {
     /* First start: begin from the workbook. */
   }
@@ -157,8 +160,11 @@ async function load(): Promise<{ state: StoredState; workbook: SourceWorkbook }>
     throw new UserError(`The saved state in ${STATE_FILE} cannot be read. Restore a backup from ${BACKUP_DIR}.`, 500);
   }
 
-  /* The workbook in the data folder changed: start from its lists, and keep every winner out of the draw. */
-  if (!state.uploadedSource && state.sourceId !== workbook.id) {
+  /*
+   * The workbook in the data folder changed: start from its lists, and keep every winner out of the draw.
+   * A workbook that is missing is not a change: the saved lists stay as they are until it is back.
+   */
+  if (!state.uploadedSource && workbook.id !== NO_WORKBOOK.id && state.sourceId !== workbook.id) {
     await backup(state, "workbook-changed");
     state.lists = eligibleLists(workbook.lists, state.winners, state.removed);
     state.sourceId = workbook.id;
@@ -192,6 +198,7 @@ function publicState(state: StoredState, workbook: SourceWorkbook): PublicState 
     registered: Object.fromEntries(dates.map((date) => [date, source.lists[date]?.length ?? 0])),
     winners: Object.fromEntries(dates.map((date) => [date, state.winners[date] ?? []])),
     removeWinner: state.removeWinner,
+    hasDataWorkbook: workbook.id !== NO_WORKBOOK.id,
     source: { kind: source.kind, fileName: source.fileName, loadedAt: source.loadedAt },
     validation: { ...source.validation, duplicatesRemoved: source.kind === "workbook" ? workbook.validation.duplicatesRemoved : source.validation.duplicatesRemoved },
   };
@@ -345,6 +352,7 @@ export function replaceWorkbook(fileName: string, lists: Lists): Promise<PublicS
 export function restoreDataWorkbook(): Promise<PublicState> {
   return serialized(async () => {
     const { state, workbook } = await load();
+    if (workbook.id === NO_WORKBOOK.id) throw new UserError("There is no workbook in the data folder. Upload one instead.", 409);
     if (!state.uploadedSource) return publicState(state, workbook);
     await backup(state, "data-workbook");
     state.uploadedSource = null;
